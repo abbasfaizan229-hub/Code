@@ -1,0 +1,132 @@
+//@version=6
+strategy("High Win-Rate Stock Pullback (v6.2)", overlay=true,
+     initial_capital=10000,
+     default_qty_type=strategy.percent_of_equity,
+     default_qty_value=10,
+     pyramiding=0,
+     commission_type=strategy.commission.percent,
+     commission_value=0.02,
+     process_orders_on_close=true)
+
+// -------------------------------------------------------
+// Goal: long-only, stock-focused pullback entries in strong trends.
+// v6.2 adds stricter regime quality + faster loser cut behavior.
+// -------------------------------------------------------
+
+// Trend regime
+trendEmaLen      = input.int(200, "Trend EMA", minval=50)
+setupEmaLen      = input.int(50, "Setup EMA", minval=10)
+entryEmaLen      = input.int(20, "Entry EMA", minval=5)
+adxLen           = input.int(14, "ADX Length", minval=2)
+adxMin           = input.float(20.0, "Minimum ADX", minval=5, step=0.5)
+minTrendDistPct  = input.float(1.0, "Min % above Trend EMA", minval=0.0, step=0.1)
+
+// Pullback + confirmation
+rsiLen           = input.int(14, "RSI Length", minval=2)
+rsiMin           = input.int(42, "RSI Pullback Min", minval=5, maxval=70)
+rsiMax           = input.int(56, "RSI Pullback Max", minval=10, maxval=90)
+reclaimLookback  = input.int(2, "Reclaim must break prior high (bars)", minval=1, maxval=5)
+minBodyPctATR    = input.float(0.15, "Min reclaim candle body (ATR %)", minval=0.0, step=0.05)
+
+// Volume quality filter
+volSmaLen        = input.int(20, "Volume SMA Length", minval=2)
+useVolumeFilter  = input.bool(true, "Require Volume >= Volume SMA")
+
+// Risk controls (win-rate biased)
+atrLen           = input.int(14, "ATR Length", minval=2)
+atrStopMult      = input.float(2.0, "ATR Stop Multiplier", minval=0.5, step=0.1)
+atrTakeMult      = input.float(0.85, "ATR Take Profit Multiplier", minval=0.2, step=0.1)
+breakEvenAtAtr   = input.float(0.7, "Move stop to breakeven at ATR", minval=0.2, step=0.1)
+hardStopPct      = input.float(1.2, "Hard stop loss %", minval=0.2, step=0.1)
+maxBarsInTrade   = input.int(10, "Max bars in trade", minval=2)
+quickFailBars    = input.int(3, "Quick-fail bars", minval=1)
+cooldownBars     = input.int(10, "Cooldown bars between trades", minval=0)
+
+// Core calculations
+trendEma    = ta.ema(close, trendEmaLen)
+setupEma    = ta.ema(close, setupEmaLen)
+entryEma    = ta.ema(close, entryEmaLen)
+rsiValue    = ta.rsi(close, rsiLen)
+atrValue    = ta.atr(atrLen)
+volSma      = ta.sma(volume, volSmaLen)
+[_, _, adxValue] = ta.dmi(adxLen, adxLen)
+priorHigh   = ta.highest(high[1], reclaimLookback)
+reclaimBody = close - open
+
+// Regime checks
+trendSlopeUp = trendEma > trendEma[5]
+trendDistOk  = close >= trendEma * (1.0 + minTrendDistPct / 100.0)
+trendUp      = close > trendEma and setupEma > trendEma and setupEma > setupEma[3] and trendSlopeUp and adxValue >= adxMin and trendDistOk
+validVolume  = not useVolumeFilter or volume >= volSma
+
+// Pullback definition: price tags entry EMA while staying above setup EMA + RSI in pullback zone
+pullbackBar  = low <= entryEma and close >= setupEma and rsiValue >= rsiMin and rsiValue <= rsiMax
+
+// Reclaim confirmation: bullish bar above entry EMA + prior highs + minimum body strength
+reclaimStrengthOk = reclaimBody >= atrValue * minBodyPctATR
+reclaimBar   = close > entryEma and close > open and close > priorHigh and reclaimStrengthOk
+
+// State machine: arm on pullback in good trend, trigger on reclaim
+var bool pullbackArmed = false
+if strategy.position_size == 0
+    if trendUp and validVolume and pullbackBar
+        pullbackArmed := true
+    if not trendUp
+        pullbackArmed := false
+else
+    pullbackArmed := false
+
+var int lastTradeBar = na
+barsSinceLastTrade = na(lastTradeBar) ? 100000 : bar_index - lastTradeBar
+canTrade = barsSinceLastTrade >= cooldownBars
+
+buySignal = strategy.position_size == 0 and canTrade and trendUp and validVolume and pullbackArmed and reclaimBar
+if buySignal
+    strategy.entry("BUY", strategy.long)
+    pullbackArmed := false
+    lastTradeBar := bar_index
+
+// Position management
+var int entryBarIndex = na
+if strategy.position_size > 0 and strategy.position_size[1] <= 0
+    entryBarIndex := bar_index
+if strategy.position_size == 0
+    entryBarIndex := na
+
+if strategy.position_size > 0
+    baseStop = strategy.position_avg_price - atrValue * atrStopMult
+    hardStop = strategy.position_avg_price * (1.0 - hardStopPct / 100.0)
+    initialStop = math.max(baseStop, hardStop)
+
+    takeProfit = strategy.position_avg_price + atrValue * atrTakeMult
+    beTriggered = high >= strategy.position_avg_price + atrValue * breakEvenAtAtr
+    managedStop = beTriggered ? math.max(initialStop, strategy.position_avg_price) : initialStop
+
+    strategy.exit("SELL", "BUY", stop=managedStop, limit=takeProfit)
+
+    // quick-fail: if trade cannot hold entry EMA in first N bars, close early
+    ageBars = not na(entryBarIndex) ? (bar_index - entryBarIndex) : 0
+    quickFail = ageBars <= quickFailBars and close < entryEma
+    timeExit = not na(entryBarIndex) and ageBars >= maxBarsInTrade
+
+    if quickFail
+        strategy.close("BUY", comment="Quick Fail")
+    else if timeExit
+        strategy.close("BUY", comment="Time Exit")
+
+sellSignal = strategy.position_size[1] > 0 and strategy.position_size == 0
+
+// Label-only visuals
+plotshape(buySignal, title="BUY", text="BUY", style=shape.labelup,
+     location=location.belowbar, color=color.green, textcolor=color.white, size=size.tiny)
+
+plotshape(sellSignal, title="SELL", text="SELL", style=shape.labeldown,
+     location=location.abovebar, color=color.red, textcolor=color.white, size=size.tiny)
+
+// Hidden debug values for Data Window
+plot(trendEma, "Trend EMA", color=color.new(color.gray, 85), display=display.none)
+plot(setupEma, "Setup EMA", color=color.new(color.blue, 85), display=display.none)
+plot(entryEma, "Entry EMA", color=color.new(color.aqua, 85), display=display.none)
+plot(rsiValue, "RSI", color=color.new(color.purple, 85), display=display.none)
+plot(volSma, "Volume SMA", color=color.new(color.orange, 85), display=display.none)
+plot(adxValue, "ADX (DMI)", color=color.new(color.red, 85), display=display.none)
